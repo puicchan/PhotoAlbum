@@ -1,3 +1,4 @@
+using Azure.Extensions.AspNetCore.Configuration.Secrets;
 using Azure.Identity;
 using Azure.Storage.Blobs;
 using Microsoft.EntityFrameworkCore;
@@ -5,6 +6,15 @@ using PhotoAlbum.Data;
 using PhotoAlbum.Services;
 
 var builder = WebApplication.CreateBuilder(args);
+
+// Add Azure Key Vault as a configuration provider using Managed Identity (DefaultAzureCredential)
+var keyVaultName = builder.Configuration["KeyVaultName"];
+if (!string.IsNullOrEmpty(keyVaultName))
+{
+    builder.Configuration.AddAzureKeyVault(
+        new Uri($"https://{keyVaultName}.vault.azure.net/"),
+        new DefaultAzureCredential());
+}
 
 // Add services to the container.
 builder.Services.AddRazorPages();
