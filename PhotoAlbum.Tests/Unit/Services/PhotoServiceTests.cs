@@ -1,11 +1,14 @@
+using Azure;
+using Azure.Storage.Blobs;
+using Azure.Storage.Blobs.Models;
 using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
+using Moq;
 using PhotoAlbum.Data;
 using PhotoAlbum.Models;
 using PhotoAlbum.Services;
-using System.Text;
 
 namespace PhotoAlbum.Tests.Unit.Services;
 
@@ -13,7 +16,8 @@ public class PhotoServiceTests : IDisposable
 {
     private readonly PhotoAlbumContext _context;
     private readonly IPhotoService _photoService;
-    private readonly string _tempUploadPath;
+    private readonly Mock<BlobContainerClient> _mockContainerClient;
+    private readonly Mock<BlobClient> _mockBlobClient;
     private readonly IConfiguration _configuration;
     private readonly ILogger<PhotoService> _logger;
 
@@ -25,9 +29,26 @@ public class PhotoServiceTests : IDisposable
             .Options;
         _context = new PhotoAlbumContext(options);
 
-        // Setup temp upload directory
-        _tempUploadPath = Path.Combine(Path.GetTempPath(), "PhotoAlbumTests", Guid.NewGuid().ToString());
-        Directory.CreateDirectory(_tempUploadPath);
+        // Setup mock BlobContainerClient and BlobClient
+        _mockContainerClient = new Mock<BlobContainerClient>();
+        _mockBlobClient = new Mock<BlobClient>();
+
+        // BlobContainerClient.GetBlobClient returns the shared mock BlobClient for any blob name
+        _mockContainerClient
+            .Setup(c => c.GetBlobClient(It.IsAny<string>()))
+            .Returns(_mockBlobClient.Object);
+
+        // BlobClient.UploadAsync succeeds by default
+        _mockBlobClient
+            .Setup(b => b.UploadAsync(It.IsAny<Stream>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(Mock.Of<Response<BlobContentInfo>>());
+
+        // BlobClient.DeleteIfExistsAsync succeeds by default
+        var mockDeleteResponse = new Mock<Response<bool>>();
+        mockDeleteResponse.SetupGet(r => r.Value).Returns(true);
+        _mockBlobClient
+            .Setup(b => b.DeleteIfExistsAsync(It.IsAny<DeleteSnapshotsOption>(), It.IsAny<BlobRequestConditions>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(mockDeleteResponse.Object);
 
         // Setup configuration
         var inMemorySettings = new Dictionary<string, string>
@@ -37,7 +58,6 @@ public class PhotoServiceTests : IDisposable
             {"FileUpload:AllowedMimeTypes:1", "image/png"},
             {"FileUpload:AllowedMimeTypes:2", "image/gif"},
             {"FileUpload:AllowedMimeTypes:3", "image/webp"},
-            {"FileUpload:UploadPath", _tempUploadPath}
         };
         _configuration = new ConfigurationBuilder()
             .AddInMemoryCollection(inMemorySettings!)
@@ -47,7 +67,7 @@ public class PhotoServiceTests : IDisposable
         _logger = new LoggerFactory().CreateLogger<PhotoService>();
 
         // Create PhotoService instance
-        _photoService = new PhotoService(_context, _configuration, _logger);
+        _photoService = new PhotoService(_context, _configuration, _logger, _mockContainerClient.Object);
     }
 
     [Fact]
@@ -104,7 +124,7 @@ public class PhotoServiceTests : IDisposable
     }
 
     [Fact]
-    public async Task UploadPhotoAsync_CreatesFileInUploadsDirectory()
+    public async Task UploadPhotoAsync_UploadsBlobToAzureStorage()
     {
         // Arrange
         var file = CreateMockFormFile("test.png", "image/png", 2048);
@@ -115,11 +135,10 @@ public class PhotoServiceTests : IDisposable
         // Assert
         Assert.True(result.Success);
 
-        // Verify file exists
-        var photo = await _context.Photos.FindAsync(result.PhotoId);
-        Assert.NotNull(photo);
-        var fullPath = Path.Combine(_tempUploadPath, photo.StoredFileName);
-        Assert.True(File.Exists(fullPath));
+        // Verify blob was uploaded to Azure Storage
+        _mockBlobClient.Verify(
+            b => b.UploadAsync(It.IsAny<Stream>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()),
+            Times.Once);
     }
 
     [Fact]
@@ -189,15 +208,12 @@ public class PhotoServiceTests : IDisposable
     }
 
     [Fact]
-    public async Task DeletePhotoAsync_RemovesFileAndDatabaseRecord()
+    public async Task DeletePhotoAsync_RemovesBlobAndDatabaseRecord()
     {
         // Arrange
         var file = CreateMockFormFile("todelete.jpg", "image/jpeg", 1024);
         var uploadResult = await _photoService.UploadPhotoAsync(file);
         var photoId = uploadResult.PhotoId!.Value;
-
-        var photo = await _context.Photos.FindAsync(photoId);
-        var fullPath = Path.Combine(_tempUploadPath, photo!.StoredFileName);
 
         // Act
         var result = await _photoService.DeletePhotoAsync(photoId);
@@ -205,7 +221,14 @@ public class PhotoServiceTests : IDisposable
         // Assert
         Assert.True(result);
         Assert.Null(await _context.Photos.FindAsync(photoId));
-        Assert.False(File.Exists(fullPath));
+
+        // Verify blob was deleted from Azure Storage
+        _mockBlobClient.Verify(
+            b => b.DeleteIfExistsAsync(
+                It.IsAny<DeleteSnapshotsOption>(),
+                It.IsAny<BlobRequestConditions>(),
+                It.IsAny<CancellationToken>()),
+            Times.Once);
     }
 
     private IFormFile CreateMockFormFile(string fileName, string contentType, long size)
@@ -222,9 +245,5 @@ public class PhotoServiceTests : IDisposable
     public void Dispose()
     {
         _context.Dispose();
-        if (Directory.Exists(_tempUploadPath))
-        {
-            Directory.Delete(_tempUploadPath, true);
-        }
     }
 }

@@ -21,6 +21,13 @@ public interface IPhotoService
     Task<Photo?> GetPhotoByIdAsync(int id);
 
     /// <summary>
+    /// Download a photo blob as a stream
+    /// </summary>
+    /// <param name="blobName">The stored blob name</param>
+    /// <returns>Stream of the blob content, or null if not found</returns>
+    Task<Stream?> GetPhotoStreamAsync(string blobName);
+
+    /// <summary>
     /// Upload a photo file
     /// </summary>
     /// <param name="file">The uploaded file</param>

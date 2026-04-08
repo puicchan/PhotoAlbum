@@ -1,3 +1,5 @@
+using Azure.Identity;
+using Azure.Storage.Blobs;
 using Microsoft.EntityFrameworkCore;
 using PhotoAlbum.Data;
 using PhotoAlbum.Services;
@@ -11,6 +13,13 @@ builder.Services.AddRazorPages();
 builder.Services.AddDbContext<PhotoAlbumContext>(options =>
     options.UseSqlServer(builder.Configuration.GetConnectionString("DefaultConnection")));
 
+// Register BlobContainerClient using DefaultAzureCredential (Managed Identity)
+var blobEndpoint = builder.Configuration["AzureStorageBlob:Endpoint"]!;
+var containerName = builder.Configuration["AzureStorageBlob:ContainerName"] ?? "photos";
+builder.Services.AddSingleton(new BlobContainerClient(
+    new Uri($"{blobEndpoint}/{containerName}"),
+    new DefaultAzureCredential()));
+
 // Register PhotoService
 builder.Services.AddScoped<IPhotoService, PhotoService>();
 
@@ -23,13 +32,6 @@ builder.Services.Configure<Microsoft.AspNetCore.Http.Features.FormOptions>(optio
 });
 
 var app = builder.Build();
-
-// Ensure uploads directory exists
-var uploadsPath = Path.Combine(app.Environment.ContentRootPath, "wwwroot", "uploads");
-if (!Directory.Exists(uploadsPath))
-{
-    Directory.CreateDirectory(uploadsPath);
-}
 
 // Run database migrations on startup in all environments (skip only when flagged as test)
 var isTestEnvironment = app.Configuration.GetValue<bool>("IsTestEnvironment");

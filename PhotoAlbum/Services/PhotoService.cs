@@ -1,3 +1,4 @@
+using Azure.Storage.Blobs;
 using Microsoft.EntityFrameworkCore;
 using PhotoAlbum.Data;
 using PhotoAlbum.Models;
@@ -6,27 +7,28 @@ using SixLabors.ImageSharp;
 namespace PhotoAlbum.Services;
 
 /// <summary>
-/// Service for photo operations including upload, retrieval, and deletion
+/// Service for photo operations including upload, retrieval, and deletion using Azure Blob Storage
 /// </summary>
 public class PhotoService : IPhotoService
 {
     private readonly PhotoAlbumContext _context;
     private readonly IConfiguration _configuration;
     private readonly ILogger<PhotoService> _logger;
-    private readonly string _uploadPath;
+    private readonly BlobContainerClient _containerClient;
     private readonly long _maxFileSizeBytes;
     private readonly string[] _allowedMimeTypes;
 
     public PhotoService(
         PhotoAlbumContext context,
         IConfiguration configuration,
-        ILogger<PhotoService> logger)
+        ILogger<PhotoService> logger,
+        BlobContainerClient containerClient)
     {
         _context = context;
         _configuration = configuration;
         _logger = logger;
+        _containerClient = containerClient;
 
-        _uploadPath = _configuration["FileUpload:UploadPath"] ?? "wwwroot/uploads";
         _maxFileSizeBytes = _configuration.GetValue<long>("FileUpload:MaxFileSizeBytes", 10485760);
         _allowedMimeTypes = _configuration.GetSection("FileUpload:AllowedMimeTypes").Get<string[]>()
             ?? new[] { "image/jpeg", "image/png", "image/gif", "image/webp" };
@@ -67,7 +69,25 @@ public class PhotoService : IPhotoService
     }
 
     /// <summary>
-    /// Upload a photo file
+    /// Download a photo blob as a stream from Azure Blob Storage
+    /// </summary>
+    public async Task<Stream?> GetPhotoStreamAsync(string blobName)
+    {
+        try
+        {
+            var blobClient = _containerClient.GetBlobClient(blobName);
+            var response = await blobClient.DownloadStreamingAsync();
+            return response.Value.Content;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Error downloading blob {BlobName}", blobName);
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Upload a photo file to Azure Blob Storage
     /// </summary>
     public async Task<UploadResult> UploadPhotoAsync(IFormFile file)
     {
@@ -98,7 +118,7 @@ public class PhotoService : IPhotoService
                 return result;
             }
 
-            // Validate file length
+            // Validate file not empty
             if (file.Length <= 0)
             {
                 result.Success = false;
@@ -106,18 +126,10 @@ public class PhotoService : IPhotoService
                 return result;
             }
 
-            // Generate unique filename
+            // Generate unique blob name
             var extension = Path.GetExtension(file.FileName);
             var storedFileName = $"{Guid.NewGuid()}{extension}";
             var relativePath = $"/uploads/{storedFileName}";
-
-            // Ensure upload directory exists
-            if (!Directory.Exists(_uploadPath))
-            {
-                Directory.CreateDirectory(_uploadPath);
-            }
-
-            var fullPath = Path.Combine(_uploadPath, storedFileName);
 
             // Extract image dimensions using ImageSharp
             int? width = null;
@@ -128,7 +140,7 @@ public class PhotoService : IPhotoService
                 width = image.Width;
                 height = image.Height;
 
-                // Reset stream position for file saving
+                // Reset stream position for blob upload
                 file.OpenReadStream().Position = 0;
             }
             catch (Exception ex)
@@ -137,15 +149,15 @@ public class PhotoService : IPhotoService
                 // Continue without dimensions - not critical
             }
 
-            // Save file to disk
+            // Upload blob to Azure Storage
             try
             {
-                using var stream = new FileStream(fullPath, FileMode.Create);
-                await file.CopyToAsync(stream);
+                var blobClient = _containerClient.GetBlobClient(storedFileName);
+                await blobClient.UploadAsync(file.OpenReadStream(), overwrite: true);
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "Error saving file {FileName} to {FullPath}", file.FileName, fullPath);
+                _logger.LogError(ex, "Error uploading blob for {FileName}", file.FileName);
                 result.Success = false;
                 result.ErrorMessage = "Error saving file. Please try again.";
                 return result;
@@ -178,17 +190,15 @@ public class PhotoService : IPhotoService
             }
             catch (Exception ex)
             {
-                // Rollback: Delete file if database save fails
+                // Rollback: Delete blob if database save fails
                 try
                 {
-                    if (File.Exists(fullPath))
-                    {
-                        File.Delete(fullPath);
-                    }
+                    var blobClient = _containerClient.GetBlobClient(storedFileName);
+                    await blobClient.DeleteIfExistsAsync();
                 }
                 catch (Exception deleteEx)
                 {
-                    _logger.LogError(deleteEx, "Error deleting file {FullPath} during rollback", fullPath);
+                    _logger.LogError(deleteEx, "Error deleting blob {BlobName} during rollback", storedFileName);
                 }
 
                 _logger.LogError(ex, "Error saving photo metadata to database for {FileName}", file.FileName);
@@ -207,7 +217,7 @@ public class PhotoService : IPhotoService
     }
 
     /// <summary>
-    /// Delete a photo by ID
+    /// Delete a photo by ID, removing both the blob and database record
     /// </summary>
     public async Task<bool> DeletePhotoAsync(int id)
     {
@@ -220,19 +230,16 @@ public class PhotoService : IPhotoService
                 return false;
             }
 
-            // Delete file from disk
-            var fullPath = Path.Combine(_uploadPath, photo.StoredFileName);
+            // Delete blob from Azure Storage
             try
             {
-                if (File.Exists(fullPath))
-                {
-                    File.Delete(fullPath);
-                }
+                var blobClient = _containerClient.GetBlobClient(photo.StoredFileName);
+                await blobClient.DeleteIfExistsAsync();
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "Error deleting file {FullPath} for photo ID {PhotoId}", fullPath, id);
-                // Continue with database deletion even if file deletion fails
+                _logger.LogError(ex, "Error deleting blob {BlobName} for photo ID {PhotoId}", photo.StoredFileName, id);
+                // Continue with database deletion even if blob deletion fails
             }
 
             // Delete from database
